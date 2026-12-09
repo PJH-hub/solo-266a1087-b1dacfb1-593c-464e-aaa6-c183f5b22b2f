@@ -1,0 +1,64 @@
+name: artifact-cutover
+
+# 制品分块仓 · 换库切流演示
+# 四个独立容器：web（网页服务）、db-old（旧库）、db-new（新库）、stress（并发压测端）。
+# 全部仅使用 Python 标准库，构建与运行均无需访问外网（除基础镜像本身）。
+
+services:
+  db-old:
+    build: ./db
+    container_name: db-old
+    environment:
+      DB_ROLE: old
+    healthcheck: &db-health
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:5001/health',timeout=2).read()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+
+  db-new:
+    build: ./db
+    container_name: db-new
+    environment:
+      DB_ROLE: new
+    healthcheck: *db-health
+
+  web:
+    build: ./web
+    container_name: web
+    environment:
+      OLD_DB_URL: http://db-old:5001
+      NEW_DB_URL: http://db-new:5001
+      OLD_DB_CONTAINER: db-old
+      # 切流完成后自动停掉旧库容器（验证新库独立承载）；置 "0" 可关闭，改为手动 docker stop db-old
+      AUTO_STOP_OLD_DB: ${AUTO_STOP_OLD_DB:-1}
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      # 用于切流完成后停止旧库容器；不挂载时会在页面提示手动停止
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      db-old:
+        condition: service_healthy
+      db-new:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2).read()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+
+  stress:
+    build: ./stress
+    container_name: stress
+    environment:
+      WEB_URL: http://web:8080
+      DURATION_SEC: ${DURATION_SEC:-60}     # 压测总时长
+      WORKERS: ${WORKERS:-10}               # 并发协程数
+      TRIGGER_CUTOVER: ${TRIGGER_CUTOVER:-1} # 在 40% 时点触发切流（等价于网页按钮）
+      CUTOVER_FRAC: ${CUTOVER_FRAC:-0.4}
+    depends_on:
+      web:
+        condition: service_healthy
