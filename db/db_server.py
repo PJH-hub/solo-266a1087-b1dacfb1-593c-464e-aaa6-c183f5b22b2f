@@ -40,13 +40,30 @@ SCHEMA = [
          received_at INTEGER NOT NULL,
          PRIMARY KEY(upload_no, chunk_index))""",
     # 定稿制品：artifact_no 为全局递增制品号，存整包原字节
+    # upload_no 为来源上传单号；Pack 解包入库的制品无来源单，置 NULL
     """CREATE TABLE IF NOT EXISTS artifacts(
          artifact_no INTEGER PRIMARY KEY,
-         upload_no   INTEGER NOT NULL UNIQUE,
+         upload_no   INTEGER UNIQUE,
          sha256      TEXT NOT NULL,
          size        INTEGER NOT NULL,
          data        BLOB NOT NULL,
          created_at  INTEGER NOT NULL)""",
+    # Git 风格对象名 sha1("blob <len>\0"+data) -> 制品号，供 REF_DELTA 基准解析
+    """CREATE TABLE IF NOT EXISTS artifact_names(
+         name        TEXT PRIMARY KEY,
+         artifact_no INTEGER NOT NULL)""",
+    # Pack 解包入库记录：idem_key 幂等；同号同参重放直接回 result_json 原回执
+    """CREATE TABLE IF NOT EXISTS pack_imports(
+         idem_key          TEXT PRIMARY KEY,
+         pack_sha256       TEXT NOT NULL,
+         pack_size         INTEGER NOT NULL,
+         object_count      INTEGER NOT NULL,
+         max_expanded_size INTEGER NOT NULL,
+         max_chain_depth   INTEGER NOT NULL,
+         expanded_total    INTEGER NOT NULL,
+         artifact_nos      TEXT NOT NULL,
+         result_json       TEXT NOT NULL,
+         created_at        INTEGER NOT NULL)""",
     # 编号发生器持久化（对账与展示用；服务内单点分配保证跨库连续）
     """CREATE TABLE IF NOT EXISTS counters(
          name  TEXT PRIMARY KEY,

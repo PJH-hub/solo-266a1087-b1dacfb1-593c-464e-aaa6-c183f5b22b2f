@@ -70,6 +70,8 @@ class Ledger:
     def __init__(self):
         self.lock = threading.Lock()
         self.orders = {}            # upload_no -> order dict
+        self.packs = {}             # idem_key -> pack import 回执
+        self.pack_artifacts = {}    # artifact_no -> {sha256,size}
         self.failures = []
         self.legal_ok = self.legal_bad = 0
         self.illegal_ok = self.illegal_bad = 0
@@ -96,6 +98,13 @@ class Ledger:
         with self.lock:
             self.orders[o["upload_no"]] = o
 
+    def add_pack(self, rec):
+        with self.lock:
+            self.packs[rec["idem_key"]] = rec
+            for o in rec["objects"]:
+                self.pack_artifacts[o["artifact_no"]] = {"sha256": o["sha256"],
+                                                         "size": o["size"]}
+
     def all(self):
         with self.lock:
             return list(self.orders.values())
@@ -105,10 +114,12 @@ L = Ledger()
 
 
 # ---------------------------------------------------------------- 基本动作
-def make_order(rng, total=None, bad_sha=False):
+def make_order(rng, total=None, bad_sha=False, parts=None):
     """开单：幂等建单号 + 总块数 + 整包 SHA-256；同时验证同号同参回原号、异参报冲突。"""
-    total = total if total is not None else rng.randint(1, 8)
-    parts = [rng.randbytes(rng.randint(256, 4096)) for _ in range(total)]
+    if parts is None:
+        total = total if total is not None else rng.randint(1, 8)
+        parts = [rng.randbytes(rng.randint(256, 4096)) for _ in range(total)]
+    total = len(parts)
     blob = b"".join(parts)
     true_sha = hashlib.sha256(blob).hexdigest()
     declared = ("0" * 64) if bad_sha else true_sha
@@ -233,6 +244,203 @@ def finalize_order(o):
     o["artifact_no"] = ano
     o["finalized_at"] = time.time()
     return True
+
+
+# ---------------------------------------------------------------- Pack v2 差量同步
+def next_artifact_no():
+    st, raw = api("GET", "/api/status")
+    if st != 200:
+        return None
+    return jj(raw).get("counters", {}).get("next_artifact_no")
+
+
+def import_pack(key, pack_b64, mx, md):
+    return api("POST", "/api/packs",
+               {"idem_key": key, "max_expanded_size": mx, "max_chain_depth": md,
+                "pack_b64": pack_b64})
+
+
+def record_pack(b):
+    L.add_pack({"idem_key": b["idem_key"], "artifact_nos": b["artifact_nos"],
+                "pack_sha256": b["pack_sha256"], "object_count": b["object_count"],
+                "expanded_total": b["expanded_total"], "objects": b["objects"]})
+
+
+def check_download(ano, sha, size):
+    st, raw = api("GET", "/api/artifacts/%d" % ano)
+    L.check(st == 200 and len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
+            "pack artifact download mismatch #%s st=%s" % (ano, st))
+
+
+def run_samples():
+    """内置样包：差量链入库逐字节校验；高膨胀/畸形样包逐一拒收、不占号、进程存活。"""
+    st, raw = api("GET", "/api/samples")
+    metas = jj(raw).get("samples", [])
+    L.check(st == 200 and len(metas) >= 10, "samples list failed st=%s" % st)
+    for m in metas:
+        name = m["name"]
+        st, raw = api("GET", "/api/samples/" + name)
+        s = jj(raw)
+        if st != 200:
+            L.check(False, "sample %s fetch failed st=%s" % (name, st))
+            continue
+        key = "sample-%s-%s" % (name, uuid.uuid4().hex[:12])
+        if s["expect"] == "ok":
+            st, raw = import_pack(key, s["pack_b64"],
+                                  s["suggested_max_expanded"], s["suggested_max_depth"])
+            b = jj(raw)
+            nos = b.get("artifact_nos") or []
+            ok = (st == 201 and len(nos) == len(s["objects"])
+                  and nos == list(range(nos[0], nos[0] + len(nos))))
+            L.check(ok, "sample %s import failed st=%s body=%s" % (name, st, b))
+            if st != 201:
+                continue
+            for i, o in enumerate(s["objects"]):
+                got = b["objects"][i]
+                L.check(got["sha256"] == o["sha256"] and got["size"] == o["size"]
+                        and got["depth"] == o["depth"] and got["artifact_no"] == nos[i],
+                        "sample %s object %d meta mismatch" % (name, i))
+                check_download(nos[i], o["sha256"], o["size"])
+            record_pack(b)
+            # 同号同参 -> 200 回原号列表；同号异参 -> 409
+            st2, b2 = import_pack(key, s["pack_b64"],
+                                  s["suggested_max_expanded"], s["suggested_max_depth"])
+            L.check(st2 == 200 and jj(b2).get("artifact_nos") == nos,
+                    "sample %s idempotent replay mismatch st=%s" % (name, st2))
+            st3, _ = import_pack(key, s["pack_b64"],
+                                 s["suggested_max_expanded"] + 1, s["suggested_max_depth"])
+            L.check(st3 == 409, "sample %s diff-params expected 409 got %s" % (name, st3),
+                    legal=False)
+        else:
+            st, raw = import_pack(key, s["pack_b64"],
+                                  s["suggested_max_expanded"], s["suggested_max_depth"])
+            b = jj(raw)
+            L.check(st == 422 and b.get("reason") == s["reason"]
+                    and isinstance(b.get("offset"), int) and "object_index" in b,
+                    "sample %s expected 422/%s got st=%s body=%s"
+                    % (name, s["reason"], st, b), legal=False)
+    # 差量链样包：链深上限 1 / 展开上限 10 必须超限拒收
+    st, raw = api("GET", "/api/samples/chain")
+    s = jj(raw)
+    st, b = import_pack("chain-depth-" + uuid.uuid4().hex[:8], s["pack_b64"], 1 << 20, 1)
+    b = jj(b)
+    L.check(st == 422 and b.get("reason") == "limit_exceeded"
+            and b.get("limit") == "chain_depth",
+            "chain depth limit not enforced st=%s %s" % (st, b), legal=False)
+    st, b = import_pack("chain-total-" + uuid.uuid4().hex[:8], s["pack_b64"], 10, 16)
+    b = jj(b)
+    L.check(st == 422 and b.get("reason") == "limit_exceeded"
+            and b.get("limit") == "total_size",
+            "chain total limit not enforced st=%s %s" % (st, b), legal=False)
+    # 高膨胀样包放宽上限可入库（约 2MB），逐字节校验
+    st, raw = api("GET", "/api/samples/inflate")
+    s = jj(raw)
+    st, raw = import_pack("inflate-big-" + uuid.uuid4().hex[:8], s["pack_b64"], 8 << 20, 4)
+    b = jj(raw)
+    L.check(st == 201 and len(b.get("artifact_nos", [])) == 1,
+            "inflate with big limit failed st=%s" % st)
+    if st == 201:
+        check_download(b["artifact_nos"][0], s["objects"][0]["sha256"],
+                       s["objects"][0]["size"])
+        record_pack(b)
+    # 进程存活
+    st, _ = api("GET", "/healthz")
+    L.check(st == 200, "web not alive after malformed packs")
+
+
+def make_derived_pair(rng):
+    """造一对基准/派生制品：d2 由 d1 局部改动 64 字节得到。"""
+    parts1 = [rng.randbytes(4096) for _ in range(4)]
+    o1 = make_order(rng, parts=parts1)
+    if not o1:
+        return None
+    for i in range(o1["total_chunks"]):
+        if do_upload(o1, i) is None:
+            return None
+    if not finalize_order(o1):
+        return None
+    d1 = b"".join(parts1)
+    d2 = bytearray(d1)
+    pos = rng.randrange(len(d2) - 64)
+    d2[pos:pos + 64] = rng.randbytes(64)
+    d2 = bytes(d2)
+    parts2 = [d2[i * 4096:(i + 1) * 4096] for i in range(4)]
+    o2 = make_order(rng, parts=parts2)
+    if not o2:
+        return None
+    for i in range(o2["total_chunks"]):
+        if do_upload(o2, i) is None:
+            return None
+    if not finalize_order(o2):
+        return None
+    return o1, o2, d1, d2
+
+
+def pack_roundtrip(rng):
+    """导出→解包→逐字节还原→幂等重放/异参冲突，全程跨切流与旧库停机。"""
+    pair = make_derived_pair(rng)
+    if not pair:
+        return
+    o1, o2, d1, d2 = pair
+    a1, a2 = o1["artifact_no"], o2["artifact_no"]
+    # ① 带基准导出：局部改动包必须小于目标原长之和
+    st, raw = api("POST", "/api/packs/export", {"targets": [a2], "base": a1})
+    b = jj(raw)
+    L.check(st == 200 and b.get("object_count") == 1
+            and b.get("size", 1 << 60) < len(d2),
+            "export with base failed/not-delta st=%s size=%s target=%s"
+            % (st, b.get("size"), len(d2)))
+    if st != 200:
+        return
+    # 配齐基准导入：须逐字节还原
+    key = "rt-%s" % uuid.uuid4().hex[:16]
+    st, raw = import_pack(key, b["pack_b64"], 1 << 20, 16)
+    r = jj(raw)
+    L.check(st == 201 and len(r.get("artifact_nos", [])) == 1,
+            "import exported pack failed st=%s %s" % (st, r))
+    if st != 201:
+        return
+    ano = r["artifact_nos"][0]
+    st2, raw2 = api("GET", "/api/artifacts/%d" % ano)
+    L.check(st2 == 200 and raw2 == d2, "roundtrip bytes mismatch artifact=%s" % ano)
+    record_pack(r)
+    # 同号同参 -> 200 回原号列表；同号异参 -> 409
+    st3, b3 = import_pack(key, b["pack_b64"], 1 << 20, 16)
+    L.check(st3 == 200 and jj(b3).get("artifact_nos") == r["artifact_nos"],
+            "import replay mismatch st=%s" % st3)
+    st4, _ = import_pack(key, b["pack_b64"], 1 << 21, 16)
+    L.check(st4 == 409, "import diff-params expected 409 got %s" % st4, legal=False)
+    # ② 无基准多目标导出（触发包内 OFS_DELTA 链）→ 导入逐字节还原、编号连续
+    st, raw = api("POST", "/api/packs/export", {"targets": [a1, a2], "base": None})
+    b = jj(raw)
+    L.check(st == 200 and b.get("object_count") == 2,
+            "export no-base failed st=%s" % st)
+    if st != 200:
+        return
+    key2 = "rt2-%s" % uuid.uuid4().hex[:16]
+    st, raw = import_pack(key2, b["pack_b64"], 1 << 20, 16)
+    r = jj(raw)
+    L.check(st == 201 and len(r.get("artifact_nos", [])) == 2,
+            "import no-base pack failed st=%s %s" % (st, r))
+    if st != 201:
+        return
+    n1, n2 = r["artifact_nos"]
+    L.check(n2 == n1 + 1, "artifact numbers not consecutive: %s" % r["artifact_nos"])
+    st, raw1 = api("GET", "/api/artifacts/%d" % n1)
+    ok1 = st == 200 and raw1 == d1
+    st, raw2 = api("GET", "/api/artifacts/%d" % n2)
+    ok2 = st == 200 and raw2 == d2
+    L.check(ok1 and ok2, "no-base roundtrip bytes mismatch")
+    record_pack(r)
+
+
+def pack_worker():
+    """Pack 差量同步压测：样包 + 持续导出/解包回路，跨越切流与旧库停机。"""
+    rng = random.Random(hash((os.getpid(), "pack", time.time_ns())) & 0xFFFFFFFF)
+    run_samples()
+    while time.time() < DEADLINE - 2:
+        pack_roundtrip(rng)
+        time.sleep(0.8)
 
 
 # ---------------------------------------------------------------- 压测线程
@@ -385,6 +593,14 @@ def verify_persistence():
                 L.check(st2 == 409, "voided order accepted chunk post-cutover no=%s" % no,
                         legal=False)
     log("切前回执复核完成（%d 单抽样）" % min(12, len(pre)))
+    # Pack 制品在旧库停机后仍可逐字节下载
+    with L.lock:
+        pas = list(L.pack_artifacts.items())
+    random.shuffle(pas)
+    for ano, pa in pas[:6]:
+        st, raw = api("GET", "/api/artifacts/%d" % ano)
+        L.check(st == 200 and hashlib.sha256(raw).hexdigest() == pa["sha256"],
+                "post-cutover pack artifact download mismatch #%s" % ano)
 
 
 def check_numbering():
@@ -412,6 +628,29 @@ def check_numbering():
            max(pre_a) if pre_a else 0, min(post_a) if post_a else 0))
 
 
+def check_rejected_no_consume():
+    """静默期校验：被拒收的包不占制品号；紧随的合法导入拿到紧邻编号。"""
+    st, raw = api("GET", "/api/samples/bad_zlib")
+    s = jj(raw)
+    before = next_artifact_no()
+    st, b = import_pack("quiescent-bad-" + uuid.uuid4().hex[:8], s["pack_b64"], 1 << 20, 16)
+    b = jj(b)
+    L.check(st == 422 and b.get("reason") == "bad_zlib",
+            "quiescent bad pack expected 422 got %s" % st, legal=False)
+    after = next_artifact_no()
+    L.check(before is not None and after == before,
+            "rejected pack consumed artifact numbers: %s -> %s" % (before, after))
+    st, raw = api("GET", "/api/samples/chain")
+    s = jj(raw)
+    st, raw = import_pack("quiescent-ok-" + uuid.uuid4().hex[:8], s["pack_b64"], 1 << 20, 16)
+    b = jj(raw)
+    L.check(st == 201 and b.get("artifact_nos") and b["artifact_nos"][0] == before,
+            "next legal import did not get consecutive number: %s vs %s"
+            % (b.get("artifact_nos"), before))
+    if st == 201:
+        record_pack(b)
+
+
 def reconcile():
     orders = []
     for o in sorted(L.all(), key=lambda x: x["upload_no"]):
@@ -421,9 +660,17 @@ def reconcile():
             "status": o["status"], "artifact_no": o["artifact_no"], "size": o["size"],
             "chunks": {str(i): hashlib.sha256(o["data"][i]).hexdigest() for i in o["chunks"]},
         })
+    with L.lock:
+        packs = [{"idem_key": k, "artifact_nos": v["artifact_nos"],
+                  "pack_sha256": v["pack_sha256"], "object_count": v["object_count"],
+                  "expanded_total": v["expanded_total"]} for k, v in L.packs.items()]
+        pack_artifacts = [{"artifact_no": n, "sha256": pa["sha256"], "size": pa["size"]}
+                          for n, pa in L.pack_artifacts.items()]
     body = {"orders": orders,
             "upload_nos": sorted(o["upload_no"] for o in L.all()),
-            "artifact_nos": sorted(o["artifact_no"] for o in L.all() if o["artifact_no"])}
+            "artifact_nos": sorted(o["artifact_no"] for o in L.all() if o["artifact_no"]),
+            "packs": packs,
+            "pack_artifacts": pack_artifacts}
     st, raw = api("POST", "/api/reconcile", body)
     res = jj(raw)
     ok = st == 200 and res.get("ok") is True
@@ -450,6 +697,8 @@ def main():
         tt = threading.Thread(target=cutover_trigger)
         tt.start()
     workers = [threading.Thread(target=worker, args=(i,)) for i in range(WORKERS)]
+    pw = threading.Thread(target=pack_worker)
+    workers.append(pw)
     for t in workers:
         t.start()
     for t in workers:
@@ -461,6 +710,7 @@ def main():
     drain()
     verify_persistence()
     check_numbering()
+    check_rejected_no_consume()
     time.sleep(1)
     res = reconcile()
     st, raw = api("GET", "/api/status")
@@ -473,6 +723,7 @@ def main():
              "reachable" if s.get("old_db_reachable") else "STOPPED"), flush=True)
     print("合法请求: ok=%d bad=%d ｜ 非法请求拦截: ok=%d bad=%d"
           % (L.legal_ok, L.legal_bad, L.illegal_ok, L.illegal_bad), flush=True)
+    print("Pack: 入库=%d 包解制品=%d" % (len(L.packs), len(L.pack_artifacts)), flush=True)
     print("对账: ok=%s checked=%s mismatches=%d"
           % (res.get("ok"), res.get("checked"), len(res.get("mismatches", []))), flush=True)
     for f in L.failures[:50]:
